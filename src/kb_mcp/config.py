@@ -602,10 +602,10 @@ def get_import_log_dirs() -> list:
 
 def _vector_index() -> str:
     value = (_get_str("SEARCH_VECTOR_INDEX", "hnsw") or "hnsw").strip().lower()
-    if value not in ("hnsw", "ivfflat"):
+    if value not in ("hnsw", "hnsw-half", "ivfflat"):
         # Not raised: get_search_config() runs on every search.
         import warnings
-        warnings.warn(f"SEARCH_VECTOR_INDEX must be 'hnsw' or 'ivfflat', not {value!r}; using 'hnsw'")
+        warnings.warn(f"SEARCH_VECTOR_INDEX must be 'hnsw', 'hnsw-half' or 'ivfflat', not {value!r}; using 'hnsw'")
         return "hnsw"
     return value
 
@@ -618,26 +618,32 @@ def get_search_config() -> dict:
 
             * `max_chunks_per_doc` (int): Maximum chunks per document in search results (Env: `SEARCH_MAX_CHUNKS_PER_DOC`, default: 10).
             * `initial_limit_multiplier` (int): Multiplier for initial chunk retrieval (Env: `SEARCH_INITIAL_LIMIT_MULTIPLIER`, default: 50).
+            * `initial_limit_start_multiplier` (int): A semantic index search first reads max_results times this many candidates, and the full `initial_limit_multiplier` only if they hold fewer than max_results documents; 0 always reads the full number (Env: `SEARCH_INITIAL_LIMIT_START_MULTIPLIER`, default: 10).
             * `rrf_k` (int): Reciprocal Rank Fusion constant (Env: `SEARCH_RRF_K`, default: 60).
             * `ivfflat_probes` (int): IVFFlat lists searched per semantic query (Env: `SEARCH_IVFFLAT_PROBES`, default: 128).
             * `ivfflat_max_probes` (int): Most lists a filtered semantic query's iterative index scan may read (Env: `SEARCH_IVFFLAT_MAX_PROBES`, default: 256).
-            * `vector_index` (str): Vector index the embedding tables should have, "hnsw" or "ivfflat" (Env: `SEARCH_VECTOR_INDEX`, default: "hnsw"). `kb tools db-maintain` builds it where missing and never drops the other kind; a new embedding table is created with it.
-            * `hnsw_ef_search` (int): Candidate list size of an HNSW index scan (Env: `SEARCH_HNSW_EF_SEARCH`, default: 200).
+            * `vector_index` (str): Vector index the embedding tables should have, "hnsw", "hnsw-half" (HNSW over half-precision vectors: about 60% of the size, so it fits in less memory) or "ivfflat" (Env: `SEARCH_VECTOR_INDEX`, default: "hnsw"). `kb tools db-maintain` builds it where missing and never drops the other kind; a new embedding table is created with it.
+            * `hnsw_ef_search` (int): Candidate list size of an HNSW index scan (Env: `SEARCH_HNSW_EF_SEARCH`, default: 1000, pgvector's maximum). It is how widely the index is explored, which costs index pages only; the candidates read from the table are bounded separately by the `initial_limit_*` multipliers.
             * `hnsw_max_scan_tuples` (int): Most rows a filtered semantic query's iterative HNSW scan may visit (Env: `SEARCH_HNSW_MAX_SCAN_TUPLES`, default: 20000).
-            * `exact_max_chunks` (int): A filtered semantic query that at most this many embedded chunks pass ranks them exactly instead of through the index (Env: `SEARCH_EXACT_MAX_CHUNKS`, default: 500000).
+            * `exact_max_chunks` (int): A filtered semantic query that at most this many embedded chunks pass ranks them exactly instead of through the index (Env: `SEARCH_EXACT_MAX_CHUNKS`, default: 20000).
+            * `fulltext_timeout_ms` (int): Statement timeout for the full-text query, in ms; 0 means none. A query that runs out of time matches too many chunks to rank; a hybrid search then returns its semantic half (Env: `SEARCH_FULLTEXT_TIMEOUT_MS`, default: 3000).
+            * `fulltext_max_estimated_matches` (int): The full-text query is not run at all when the planner estimates more matching chunks than this; 0 means always run it (Env: `SEARCH_FULLTEXT_MAX_ESTIMATED_MATCHES`, default: 20000).
             * `vector_timeout_ms` (int): Statement timeout for a semantic query, in ms; 0 means none (Env: `SEARCH_VECTOR_TIMEOUT_MS`, default: 30000).
     """
     return {
         'max_chunks_per_doc': _get_int("SEARCH_MAX_CHUNKS_PER_DOC", 10),
         'initial_limit_multiplier': _get_int("SEARCH_INITIAL_LIMIT_MULTIPLIER", 50),
+        'initial_limit_start_multiplier': _get_int("SEARCH_INITIAL_LIMIT_START_MULTIPLIER", 10),
         'rrf_k': _get_int("SEARCH_RRF_K", 60),
         'ivfflat_probes': _get_int("SEARCH_IVFFLAT_PROBES", 128),
         'ivfflat_max_probes': _get_int("SEARCH_IVFFLAT_MAX_PROBES", 256),
         'vector_index': _vector_index(),
-        'hnsw_ef_search': _get_int("SEARCH_HNSW_EF_SEARCH", 200),
+        'hnsw_ef_search': _get_int("SEARCH_HNSW_EF_SEARCH", 1000),
         'hnsw_max_scan_tuples': _get_int("SEARCH_HNSW_MAX_SCAN_TUPLES", 20000),
-        'exact_max_chunks': _get_int("SEARCH_EXACT_MAX_CHUNKS", 500000),
+        'exact_max_chunks': _get_int("SEARCH_EXACT_MAX_CHUNKS", 20000),
         'vector_timeout_ms': _get_int("SEARCH_VECTOR_TIMEOUT_MS", 30000),
+        'fulltext_timeout_ms': _get_int("SEARCH_FULLTEXT_TIMEOUT_MS", 3000),
+        'fulltext_max_estimated_matches': _get_int("SEARCH_FULLTEXT_MAX_ESTIMATED_MATCHES", 20000),
         'router_enabled': _get_bool("ROUTER_ENABLED", False),
     }
 

@@ -831,8 +831,25 @@ def optimize_embedding_index(embedding_name: str, session=None) -> Dict[str, Any
 # the 2.2M-vector table, 2026-11-13: built in ~4-5 min with 6 GB
 # maintenance_work_mem and 4 workers, 4.3 GB, warm searches 0.06-0.15 s
 # against 0.3-0.5 s on IVFFlat.
-def hnsw_index_name(table_name: str) -> str:
-    return f"{table_name}_hnsw_idx"
+#
+# Half precision (`half=True`, SEARCH_VECTOR_INDEX=hnsw-half): the same graph
+# over `embedding::halfvec(dim)`, 2 bytes per dimension instead of 4. The index
+# holds a copy of every vector, so it shrinks to roughly 60%; the table keeps
+# full precision. Why: an index scan reads a few thousand index pages at
+# random, 26 ms when they are in shared_buffers and 17 s when they are not
+# (measured 2026-11-25, 1.63M vectors, 3.1 GB index, 4 GB shared_buffers), and
+# the full-precision index did not stay cached next to everything else. It has
+# its own name, so both can exist while switching over; a search uses the
+# half-precision one as soon as it is valid (search_pgvector).
+def hnsw_index_name(table_name: str, half: bool = False) -> str:
+    return f"{table_name}_hnsw_half_idx" if half else f"{table_name}_hnsw_idx"
+
+
+def hnsw_index_column(halfvec_dim: Optional[int] = None) -> str:
+    """What an HNSW index is built on: the column, or its half-precision cast."""
+    if halfvec_dim:
+        return f"(embedding::halfvec({int(halfvec_dim)})) halfvec_cosine_ops"
+    return "embedding vector_cosine_ops"
 
 
 def _index_valid(conn, name: str):
@@ -845,8 +862,11 @@ def _index_valid(conn, name: str):
 
 
 def _build_hnsw_index(bind, table_name: str, index_name: str, m: int = 16, ef_construction: int = 64,
-                      maintenance_work_mem: str = "6GB", parallel_workers: Optional[int] = None) -> bool:
+                      maintenance_work_mem: str = "6GB", parallel_workers: Optional[int] = None,
+                      halfvec_dim: Optional[int] = None) -> bool:
     """Build an HNSW index CONCURRENTLY; False if a valid one already exists.
+
+    halfvec_dim (the embedding dimension) builds the half-precision index.
 
     The build is fast only while the graph fits in maintenance_work_mem
     (~4-5 GB for 2.2M 384-d vectors); with Postgres's 64 MB default it falls
@@ -869,7 +889,7 @@ def _build_hnsw_index(bind, table_name: str, index_name: str, m: int = 16, ef_co
         conn.execute(text(f"""
             CREATE INDEX CONCURRENTLY "{index_name}"
             ON "{table_name}"
-            USING hnsw (embedding vector_cosine_ops)
+            USING hnsw ({hnsw_index_column(halfvec_dim)})
             WITH (m = {int(m)}, ef_construction = {int(ef_construction)})
         """))
         if not _index_valid(conn, index_name):
@@ -880,44 +900,47 @@ def _build_hnsw_index(bind, table_name: str, index_name: str, m: int = 16, ef_co
 
 
 def _drop_vector_index(bind, table_name: str, which: str) -> str:
-    """Drop the HNSW or the IVFFlat index CONCURRENTLY; returns what was done.
+    """Drop one vector index (hnsw, hnsw-half, ivfflat) CONCURRENTLY; returns what was done.
 
-    The IVFFlat index is only dropped while a valid HNSW index exists, so the
-    table never ends up without a vector index.
+    An index is only dropped while another valid vector index exists, so the
+    table never ends up without one.
     """
     from sqlalchemy import text
 
-    names = {"hnsw": hnsw_index_name(table_name), "ivfflat": f"{table_name}_vector_idx"}
+    names = {"hnsw": hnsw_index_name(table_name), "hnsw-half": hnsw_index_name(table_name, half=True),
+             "ivfflat": f"{table_name}_vector_idx"}
     name = names[which]
     with bind.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         if _index_valid(conn, name) is None:
             return f"No {which} index {name} on {table_name}"
-        if which == "ivfflat" and not _index_valid(conn, names["hnsw"]):
-            raise RuntimeError(f"refusing to drop {name}: {table_name} has no valid HNSW index")
+        if not any(_index_valid(conn, n) for k, n in names.items() if k != which):
+            raise RuntimeError(f"refusing to drop {name}: {table_name} has no other valid vector index")
         conn.execute(text(f'DROP INDEX CONCURRENTLY IF EXISTS "{name}"'))
     return f"Dropped {which} index {name}"
 
 
 def hnsw_index(embedding_name: Optional[str] = None, drop: Optional[str] = None, m: int = 16,
                ef_construction: int = 64, maintenance_work_mem: str = "6GB",
-               parallel_workers: Optional[int] = None) -> str:
+               parallel_workers: Optional[int] = None, halfvec: bool = False) -> str:
     """Build the HNSW index for an embedding table, or drop one of its vector indexes.
 
-    drop=None builds the HNSW index; drop="hnsw" removes it again (searches go
-    back to IVFFlat at once); drop="ivfflat" removes the IVFFlat index once a
-    valid HNSW index exists. Returns a one-line message.
+    drop=None builds the HNSW index (halfvec=True: the half-precision one);
+    drop="hnsw" / "hnsw-half" / "ivfflat" removes that index, only while
+    another valid vector index exists. Returns a one-line message.
     """
     with get_db_session() as session:
         if session.bind.dialect.name != "postgresql":
             return "Vector indexes are only supported on PostgreSQL"
-        _, embedding_table, _ = _get_embedding_table(session, embedding_name)
+        config, embedding_table, _ = _get_embedding_table(session, embedding_name)
         table = embedding_table.name
+        halfvec_dim = int(config.dimension) if halfvec else None
         session.commit()  # the index work runs on its own autocommit connection
         if drop:
             return _drop_vector_index(session.bind, table, drop)
-        name = hnsw_index_name(table)
+        name = hnsw_index_name(table, half=halfvec)
         if not _build_hnsw_index(session.bind, table, name, m=m, ef_construction=ef_construction,
-                                 maintenance_work_mem=maintenance_work_mem, parallel_workers=parallel_workers):
+                                 maintenance_work_mem=maintenance_work_mem, parallel_workers=parallel_workers,
+                                 halfvec_dim=halfvec_dim):
             return f"HNSW index {name} already exists"
         return f"Built HNSW index {name} (m={m}, ef_construction={ef_construction})"
 

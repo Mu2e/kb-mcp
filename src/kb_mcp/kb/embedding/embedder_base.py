@@ -220,22 +220,26 @@ class BaseEmbedder(ABC):
             if dialect_name == 'postgresql':
                 from sqlalchemy import text, inspect as sqlalchemy_inspect
                 from ...config import get_search_config
-                from .embedding import hnsw_index_name
+                from .embedding import hnsw_index_column, hnsw_index_name
                 ivfflat_name = f"{embedding_table.name}_vector_idx"
-                hnsw_name = hnsw_index_name(embedding_table.name)
+                hnsw_names = (hnsw_index_name(embedding_table.name),
+                              hnsw_index_name(embedding_table.name, half=True))
                 inspector = sqlalchemy_inspect(session.bind)
 
+                # An expression index (the half-precision one) is listed too.
                 indexes = inspector.get_indexes(embedding_table.name)
-                has_vector_index = any(idx['name'] in (ivfflat_name, hnsw_name) for idx in indexes)
+                has_vector_index = any(idx['name'] in (ivfflat_name, *hnsw_names) for idx in indexes)
 
                 if not has_vector_index:
                     kind = get_search_config()['vector_index']
                     # Quote identifiers to handle special characters like hyphens.
-                    if kind == 'hnsw':
+                    if kind in ('hnsw', 'hnsw-half'):
+                        half = kind == 'hnsw-half'
+                        hnsw_name = hnsw_index_name(embedding_table.name, half=half)
                         index_name, ddl = hnsw_name, f"""
                             CREATE INDEX IF NOT EXISTS "{hnsw_name}"
                             ON "{embedding_table.name}"
-                            USING hnsw (embedding vector_cosine_ops)
+                            USING hnsw ({hnsw_index_column(config.dimension if half else None)})
                             WITH (m = 16, ef_construction = 64)
                         """
                     else:

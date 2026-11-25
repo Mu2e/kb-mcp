@@ -9,6 +9,57 @@ from sqlalchemy import text
 logger = logging.getLogger(__name__)
 
 
+class FulltextTooBroad(RuntimeError):
+    """The full-text query matches too many chunks to be ranked in time.
+
+    Full-text search earns its place on rare, exact tokens (an error code, a
+    part number, a function name), which embeddings handle badly and which
+    match few chunks. Ranking needs every matching chunk's tsvector, which the
+    GIN index does not hold: one or more table reads per match. Measured
+    2026-11-25 (1.6M chunks, cold cache): 2-600 matches 0.1-2 s, 20,000
+    matches 7 s, 120,000 matches 30 s, `magnet` (316,000) 29 s even as a
+    parallel scan. Words that match that widely are ordinary vocabulary, which
+    the semantic half covers, so such a query is skipped (`reason` "estimate")
+    or stopped (`reason` "timeout") instead of making every search wait.
+    A hybrid search then returns its semantic half; a full-text-only search
+    gets this error rather than an empty result that looks like "no match".
+    """
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(f"full-text query too broad ({reason}): {detail}")
+        self.reason = reason
+
+
+def _estimated_matches(session, query: str) -> Optional[int]:
+    """The planner's estimate of how many chunks match, or None if unknown.
+
+    Costs under a millisecond and reads no table: it comes from the word
+    statistics ANALYZE keeps. Right for single words; for several words it
+    assumes they are independent and so errs low, by up to a few hundred times
+    for words that belong together (measured 2026-11-25: 19 estimated, 11,214
+    real). So a high estimate is a safe reason to skip, and a low one proves
+    nothing -- the statement timeout covers those.
+    """
+    import json
+
+    try:
+        with session.begin_nested():  # a failed EXPLAIN must not abort the search's transaction
+            plan = session.execute(
+                text("EXPLAIN (FORMAT JSON) SELECT 1 FROM chunks "
+                     "WHERE text_search_vector @@ websearch_to_tsquery('english', :query)"),
+                {"query": query},
+            ).scalar()
+        if isinstance(plan, str):
+            plan = json.loads(plan)
+        return int(plan[0]["Plan"]["Plan Rows"])
+    except Exception:
+        return None
+
+
+def _is_statement_timeout(exc: Exception) -> bool:
+    return "statement timeout" in str(exc) or "QueryCanceled" in type(getattr(exc, "orig", exc)).__name__
+
+
 def search_fulltext(
     query: str,
     max_results: int = 10,
@@ -207,7 +258,27 @@ def search_fulltext(
             ]
             logger.info("Full-text search query execution plan:\n" + "\n".join(explain_output))
 
-        results = session.execute(text(fulltext_query), query_params).all()
+        # Too broad to be worth ranking? See FulltextTooBroad. First the free
+        # check, then a bound on the query itself. The savepoint keeps a
+        # cancelled statement from aborting the caller's transaction, and
+        # takes the SET LOCAL with it.
+        max_estimate = int(search_config['fulltext_max_estimated_matches'])
+        if max_estimate > 0:
+            estimate = _estimated_matches(session, query)
+            if estimate is not None and estimate > max_estimate:
+                raise FulltextTooBroad("estimate", f"about {estimate} chunks match, limit {max_estimate}")
+        timeout_ms = int(search_config['fulltext_timeout_ms'])
+        try:
+            with session.begin_nested():
+                if timeout_ms > 0:
+                    session.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+                results = session.execute(text(fulltext_query), query_params).all()
+                if timeout_ms > 0:
+                    session.execute(text("SET LOCAL statement_timeout = DEFAULT"))
+        except Exception as e:
+            if timeout_ms > 0 and _is_statement_timeout(e):
+                raise FulltextTooBroad("timeout", f"not ranked within {timeout_ms} ms") from e
+            raise
 
         logger.debug(
             "Full-text search retrieved %d chunk results",

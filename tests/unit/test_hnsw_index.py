@@ -129,3 +129,48 @@ def test_an_unknown_vector_index_warns_instead_of_breaking_searches(monkeypatch)
     monkeypatch.setenv("SEARCH_VECTOR_INDEX", "hnws")
     with pytest.warns(UserWarning, match="SEARCH_VECTOR_INDEX"):
         assert get_search_config()["vector_index"] == "hnsw"
+
+
+# --- half-precision HNSW index (SEARCH_VECTOR_INDEX=hnsw-half) ---------------
+
+def test_half_precision_index_has_its_own_name():
+    assert hnsw_index_name("emb", half=True) == "emb_hnsw_half_idx"
+    assert hnsw_index_name("emb") == "emb_hnsw_idx"
+
+
+def test_halfvec_build_indexes_the_half_precision_cast():
+    built = {"done": False}
+    session, conn = _session(lambda name: True if built["done"] else None)
+    orig = conn.execute.side_effect
+
+    def execute(stmt, params=None):
+        if "CREATE INDEX CONCURRENTLY" in str(stmt):
+            built["done"] = True
+        return orig(stmt, params)
+
+    conn.execute.side_effect = execute
+    assert _build_hnsw_index(session, "emb", "emb_hnsw_half_idx", halfvec_dim=384) is True
+    create = next(s for s in _sql(conn) if "CREATE INDEX" in s)
+    assert 'CONCURRENTLY "emb_hnsw_half_idx"' in create
+    assert "USING hnsw ((embedding::halfvec(384)) halfvec_cosine_ops)" in create
+
+
+def test_full_hnsw_is_dropped_once_the_half_precision_one_is_valid():
+    session, conn = _session({"emb_hnsw_idx": True, "emb_hnsw_half_idx": True})
+    assert "Dropped hnsw index emb_hnsw_idx" in _drop_vector_index(session, "emb", "hnsw")
+    assert _sql(conn) == ['DROP INDEX CONCURRENTLY IF EXISTS "emb_hnsw_idx"']
+
+
+def test_the_last_valid_vector_index_is_never_dropped():
+    for which, present in (("hnsw", {"emb_hnsw_idx": True}),
+                           ("hnsw-half", {"emb_hnsw_half_idx": True, "emb_hnsw_idx": False})):
+        session, conn = _session(present)
+        with pytest.raises(RuntimeError, match="no other valid vector index"):
+            _drop_vector_index(session, "emb", which)
+        assert not _sql(conn)
+
+
+def test_hnsw_half_is_an_accepted_vector_index(monkeypatch):
+    from kb_mcp.config import get_search_config
+    monkeypatch.setenv("SEARCH_VECTOR_INDEX", "hnsw-half")
+    assert get_search_config()["vector_index"] == "hnsw-half"

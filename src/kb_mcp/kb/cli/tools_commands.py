@@ -1157,14 +1157,19 @@ def cmd_db_maintain(args):
     # Once the HNSW index is valid the planner uses it. Roll back with
     # SEARCH_VECTOR_INDEX=ivfflat and `kb embedding hnsw-index --drop hnsw`.
     from ...config import get_search_config
-    if get_search_config()["vector_index"] == "hnsw":
+    # hnsw-half: the half-precision HNSW index (see hnsw_index_name); a
+    # full-precision one next to it is left alone, like the IVFFlat index.
+    vector_index = get_search_config()["vector_index"]
+    if vector_index in ("hnsw", "hnsw-half"):
         from ..embedding.embedding import _build_hnsw_index, hnsw_index_name
-        for table, _dim in embedding_tables:
+        half = vector_index == "hnsw-half"
+        for table, dim in embedding_tables:
             print(f"Checking HNSW index on {table}...")
-            if _build_hnsw_index(engine, table, hnsw_index_name(table),
+            if _build_hnsw_index(engine, table, hnsw_index_name(table, half=half),
                                  maintenance_work_mem=args.hnsw_maintenance_work_mem,
-                                 parallel_workers=args.parallel_workers):
-                print(f"  built {hnsw_index_name(table)}.")
+                                 parallel_workers=args.parallel_workers,
+                                 halfvec_dim=int(dim) if half else None):
+                print(f"  built {hnsw_index_name(table, half=half)}.")
             else:
                 print("  present.")
 
