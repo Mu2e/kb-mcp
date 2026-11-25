@@ -264,6 +264,27 @@ def _create_gist_field(content: str) -> str:
     return f'<div style="white-space: pre-wrap; word-wrap: break-word;">{content_escaped}</div>'
 
 
+def find_cited_document(cited: str):
+    """The document a chat citation `【...】` points to, or None.
+
+    The agent is told to cite a doc_id, but what it copies is whatever
+    identifies the document in the tool results it read: the `ID:` line of a
+    kb_search hit is the document's UUID, and the kb_get commands there use
+    "source_id/doc_id". Looked up as a doc_id only, both ended in "Document
+    Not Found" (checked 2026-11-25 against mu2e-wiki/Docker). So: the doc_id
+    as written first -- a doc_id may itself contain a "/" -- then the forms
+    kb_get accepts. Only the id is needed, so text and binary are not loaded.
+    """
+    from ....kb import get
+
+    cited = (cited or "").strip()
+    if not cited:
+        return None
+    doc = get(doc_id=cited, defer_content=True) or get(cited, defer_content=True)
+    # Several documents can share a doc_id (one per source); take the first.
+    return doc[0] if isinstance(doc, list) else doc
+
+
 def setup_documents_routes(app, oauth_provider, session_manager: WebSessionManager, require_auth_html, require_auth_api):
     """Setup document management web interface routes.
 
@@ -1625,9 +1646,8 @@ def setup_documents_routes(app, oauth_provider, session_manager: WebSessionManag
             session_data = {}
 
         doc_id_str = request.path_params["doc_id_str"]
-        from ....kb import get
         try:
-            doc = get(doc_id=doc_id_str)
+            doc = find_cited_document(doc_id_str)
             if not doc:
                 return HTMLResponse(
                     html_templates.base_template(
@@ -1638,9 +1658,6 @@ def setup_documents_routes(app, oauth_provider, session_manager: WebSessionManag
                     ),
                     status_code=404,
                 )
-            # get() may return a list if multiple docs share the same doc_id; take the first
-            if isinstance(doc, list):
-                doc = doc[0]
             return RedirectResponse(url=f"/web/document/{doc.id}", status_code=302)
         except Exception as e:
             logger.error(f"Error looking up doc_id {doc_id_str}: {e}")
