@@ -274,15 +274,30 @@ def find_cited_document(cited: str):
     Not Found" (checked 2026-11-25 against mu2e-wiki/Docker). So: the doc_id
     as written first -- a doc_id may itself contain a "/" -- then the forms
     kb_get accepts. Only the id is needed, so text and binary are not loaded.
+
+    A document is taken only if the citation names it. `get` treats empty
+    parts as "no filter": an incomplete citation such as "/" or "mu2e-wiki/"
+    returned every document, or every one of the source, and the link opened
+    an unrelated one (review of #38).
     """
     from ....kb import get
 
     cited = (cited or "").strip()
     if not cited:
         return None
-    doc = get(doc_id=cited, defer_content=True) or get(cited, defer_content=True)
-    # Several documents can share a doc_id (one per source); take the first.
-    return doc[0] if isinstance(doc, list) else doc
+
+    def names(doc) -> bool:
+        return cited in (str(doc.id), doc.doc_id,
+                         f"{doc.source_id}/{doc.doc_id}", f"{doc.source_id}_{doc.doc_id}")
+
+    lookups = (lambda: get(doc_id=cited, defer_content=True), lambda: get(cited, defer_content=True))
+    for lookup in lookups:  # the second only if the first finds nothing
+        found = lookup()
+        # Several documents can share a doc_id (one per source); take the first.
+        for doc in (found if isinstance(found, list) else [found] if found else []):
+            if names(doc):
+                return doc
+    return None
 
 
 def setup_documents_routes(app, oauth_provider, session_manager: WebSessionManager, require_auth_html, require_auth_api):

@@ -65,3 +65,15 @@ def test_only_the_id_is_needed_so_text_and_images_are_not_loaded(calls):
 def test_a_doc_id_shared_by_several_documents_gives_the_first(monkeypatch):
     monkeypatch.setattr(kb, "get", lambda *a, **kw: [DOCKER, SUBPAGE] if kw.get("doc_id") else None)
     assert find_cited_document("Docker") is DOCKER
+
+
+@pytest.mark.parametrize("cited", ["/", "mu2e-wiki/", "/Docker", "_", "mu2e-wiki_"])
+def test_an_incomplete_citation_does_not_open_an_unrelated_document(monkeypatch, cited):
+    """`get` reads empty parts as "no filter" and returns everything; none of it is the citation."""
+    monkeypatch.setattr(kb, "get", lambda *a, **kw: None if kw.get("doc_id") else [DOCKER, SUBPAGE])
+    assert find_cited_document(cited) is None
+
+
+def test_a_lookup_that_returns_another_document_is_not_taken(monkeypatch):
+    monkeypatch.setattr(kb, "get", lambda *a, **kw: None if kw.get("doc_id") else SUBPAGE)
+    assert find_cited_document("mu2e-wiki/Docker") is None
