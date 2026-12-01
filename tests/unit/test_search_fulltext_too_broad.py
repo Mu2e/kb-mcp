@@ -128,3 +128,34 @@ def test_hybrid_search_keeps_its_semantic_half_and_says_what_happened(monkeypatc
     out = hybrid.search_hybrid("magnet", max_results=5, session=s, rerank=False)
     assert out["metadata"]["fulltext_status"] == status
     assert [r["doc_id"] for r in out["results"]] == ["d1"]
+
+
+# -- what an agent sees ----------------------------------------------------------
+
+@pytest.mark.parametrize("reason", ["estimate", "timeout"])
+def test_kb_search_fulltext_only_answers_with_a_hint(monkeypatch, reason):
+    """A full-text-only kb_search that is too broad tells the agent what to do instead."""
+    import json
+    mcp = importlib.import_module("kb_mcp.server.mcp")
+    search_pkg = importlib.import_module("kb_mcp.kb.search")
+
+    def too_broad(**kw):
+        raise ft.FulltextTooBroad(reason, "detail")
+
+    monkeypatch.setattr(search_pkg, "search_fulltext", too_broad)
+    out = json.loads(mcp.kb_search(query="magnet", search_type="fulltext"))
+    assert out["error"].startswith(f"full-text query too broad ({reason})")
+    assert "hybrid" in out["hint"]
+
+
+def test_kb_search_other_errors_have_no_hint(monkeypatch):
+    import json
+    mcp = importlib.import_module("kb_mcp.server.mcp")
+    search_pkg = importlib.import_module("kb_mcp.kb.search")
+
+    def broken(**kw):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(search_pkg, "search_fulltext", broken)
+    out = json.loads(mcp.kb_search(query="magnet", search_type="fulltext"))
+    assert out == {"error": "database down"}

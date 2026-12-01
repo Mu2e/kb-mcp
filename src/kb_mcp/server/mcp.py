@@ -525,6 +525,19 @@ def kb_search(
         return json.dumps(result_json, indent=2)
 
     except Exception as e:
+        from ..kb.search.search_fulltext import FulltextTooBroad
+        if isinstance(e, FulltextTooBroad):
+            # Only a full-text-only search gets here (hybrid search keeps its
+            # semantic half). The agent needs to know what to do next, not
+            # just that it failed: in the evals of 2026-11-25 agents that got
+            # the bare message retried the same broad words.
+            logger.info(f"kb_search: {e}")
+            return json.dumps({
+                "error": str(e),
+                "hint": "Full-text search is for rare exact terms (an error code, a part number, a "
+                        "name). These words match too many chunks to rank: search again with "
+                        "search_type 'hybrid' (the default), or use a rarer term.",
+            }, indent=2)
         logger.error(f"Error in kb_search: {e}", exc_info=True)
         return json.dumps({"error": str(e)}, indent=2)
 
