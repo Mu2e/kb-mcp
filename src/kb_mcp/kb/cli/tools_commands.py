@@ -3201,11 +3201,6 @@ def setup_commands(subparsers):
     )
     db_maintain_parser.add_argument("--analyze", action="store_true", help="Refresh planner statistics (default if no flags given)")
     db_maintain_parser.add_argument("--vacuum", action="store_true", help="Reclaim dead tuple space")
-    db_maintain_parser.add_argument(
-        "--prewarm", action="store_true",
-        help="Last step: load the vector index searches use into shared buffers (pg_prewarm), "
-             "so the first searches after a large write do not read it from disk",
-    )
     db_maintain_parser.add_argument("--reindex-vectors", action="store_true", help="Rebuild IVFFlat indexes with lists sized to each table's row count")
     db_maintain_parser.add_argument(
         "--maintenance-work-mem", default="512MB",
@@ -3224,6 +3219,11 @@ def setup_commands(subparsers):
     db_maintain_parser.add_argument(
         "--parallel-workers", type=int, default=None,
         help="Session max_parallel_maintenance_workers for index builds (default: the server's)",
+    )
+    db_maintain_parser.add_argument(
+        "--prewarm", action="store_true",
+        help="Last step: load the vector index searches use into shared buffers (pg_prewarm), "
+             "so the first searches after a large write do not read it from disk",
     )
     db_maintain_parser.set_defaults(func=cmd_db_maintain)
 
