@@ -1,5 +1,6 @@
 """Tools and utility commands (stats, logs, drop_table, chunk_and_embed_all, deduplicate)."""
 
+import time
 import json
 import sys
 
@@ -1070,6 +1071,47 @@ def cmd_db_kill_idle(args):
     print(f"Terminated {terminated} session(s).")
 
 
+def _prewarm_vector_indexes(engine, tables):
+    """Load the vector index each search walks into shared buffers (pg_prewarm).
+
+    A large write -- an import, a backfill, VACUUM -- pushes the index out of
+    the server's 4 GB of shared buffers, and every search then reads it back
+    from disk page by page: plain DocDB searches took 40-240 s and timed out
+    after a 700k-row backfill (2026-11-27), against ~6 s once the index was
+    loaded again (1.8 GB, 3.5-7 s with pg_prewarm). The index used is the
+    half-precision one when it is valid, as in search_pgvector, else the
+    full-precision one. Best-effort: a missing extension or index is reported,
+    never fatal.
+    """
+    from sqlalchemy import text
+    from ..embedding.embedding import hnsw_index_name
+
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+        for table in tables:
+            name = None
+            for half in (True, False):
+                candidate = hnsw_index_name(table, half=half)
+                valid = conn.execute(
+                    text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:n)"),
+                    {"n": f'"{candidate}"'},
+                ).scalar()
+                if valid:
+                    name = candidate
+                    break
+            if name is None:
+                print(f"  {table}: no valid HNSW index, nothing to prewarm")
+                continue
+            t0 = time.time()
+            try:
+                blocks = conn.execute(text("SELECT pg_prewarm(CAST(:n AS regclass), 'buffer')"),
+                                      {"n": f'"{name}"'}).scalar()
+            except Exception as e:  # noqa: BLE001 - extension missing, no privilege
+                print(f"  {name}: not prewarmed ({str(e).strip().splitlines()[0][:150]})")
+                continue
+            print(f"  {name}: {blocks:,} blocks loaded in {time.time() - t0:.1f}s")
+
+
 def cmd_db_maintain(args):
     """Post-bulk-load Postgres bookkeeping: refresh planner statistics
     (ANALYZE), reclaim dead tuple space (VACUUM), and rebuild the pgvector
@@ -1109,7 +1151,7 @@ def cmd_db_maintain(args):
     )
     from ..db_models import Base, ParserComparison, ParserCategories, LLMUsage, ImportRun  # noqa: F401
 
-    do_analyze = args.analyze or not (args.vacuum or args.reindex_vectors)
+    do_analyze = args.analyze or not (args.vacuum or args.reindex_vectors or getattr(args, "prewarm", False))
     engine = get_engine()
     inspector = sqlalchemy_inspect(engine)
     existing = set(inspector.get_table_names())
@@ -1203,6 +1245,9 @@ def cmd_db_maintain(args):
             for table in all_tables:
                 conn.execute(text(f'VACUUM "{table}"'))
         print("  done.")
+
+    if getattr(args, "prewarm", False):
+        _prewarm_vector_indexes(engine, [t for t, _dim in embedding_tables])
 
     if args.reindex_vectors:
         if not embedding_tables:
@@ -3156,6 +3201,11 @@ def setup_commands(subparsers):
     )
     db_maintain_parser.add_argument("--analyze", action="store_true", help="Refresh planner statistics (default if no flags given)")
     db_maintain_parser.add_argument("--vacuum", action="store_true", help="Reclaim dead tuple space")
+    db_maintain_parser.add_argument(
+        "--prewarm", action="store_true",
+        help="Last step: load the vector index searches use into shared buffers (pg_prewarm), "
+             "so the first searches after a large write do not read it from disk",
+    )
     db_maintain_parser.add_argument("--reindex-vectors", action="store_true", help="Rebuild IVFFlat indexes with lists sized to each table's row count")
     db_maintain_parser.add_argument(
         "--maintenance-work-mem", default="512MB",

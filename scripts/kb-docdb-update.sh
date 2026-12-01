@@ -258,12 +258,14 @@ fi
 # this app's tables. VACUUM also merges the full-text index's pending list
 # (new chunks land there unsorted, and every full-text search scans it until
 # it is merged); it was found full on 2026-09-24, four days after autovacuum
-# last touched `chunks`. Upkeep failing does not fail the run: the import
-# itself is what matters, and the next run retries.
+# last touched `chunks`. --prewarm then loads the vector index back into
+# memory, which the writes pushed out (searches read it from disk otherwise).
+# Upkeep failing does not fail the run: the import itself is what matters,
+# and the next run retries.
 {
     echo "--- db-maintain ---"
     m_start=$(date +%s)
-    if kb tools db-maintain --analyze --vacuum; then
+    if kb tools db-maintain --analyze --vacuum --prewarm; then
         echo "db-maintain done in $(( $(date +%s) - m_start ))s"
     else
         echo "WARNING: db-maintain did not complete (the import is unaffected)"
