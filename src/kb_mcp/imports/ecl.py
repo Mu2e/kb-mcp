@@ -108,6 +108,24 @@ def attachments_of(xml_text: str, include_images: bool = False) -> List[Dict[str
     return out
 
 
+def is_login_page(response: Any, ext: str) -> bool:
+    """Whether ECL answered with its login page instead of the attachment.
+
+    Without a valid session ECL does not refuse a file: it redirects to
+    /U/login?message=Login required, and the client follows that to an
+    HTTP 200 HTML page (checked 2026-11-30). The final URL says so for every
+    file type. An HTML attachment cannot be told from that page by how its
+    body starts, so the page's login form is checked too; any other type
+    that arrives as HTML is not the file.
+    """
+    if "/U/login" in urlparse(getattr(response, "url", "") or "").path:
+        return True
+    body = response.content or b""
+    if ext in ("html", "htm"):
+        return b'name="loginform"' in body or b"/U/doLogin" in body
+    return body[:15].lstrip().lower().startswith((b"<!doctype", b"<html"))
+
+
 def attachment_doc_id(entry_id: int, filename: str) -> str:
     """``<entry>-<stem>_<ext>``, as DocDB names its files: an entry's attachments
     sort together, and ``{"wildcard": {"doc_id": "6098-*"}}`` finds all of them."""
@@ -250,10 +268,7 @@ class ECLSource(Source):
             f = self.session.get(f"https://{urlparse(self.live_base).netloc}{quote(unquote(att['path']))}",
                                  timeout=max(self.timeout, 300))
             body = f.content
-            # A login page instead of the file means the session did not reach it.
-            login_page = body[:15].lstrip().lower().startswith((b"<!doctype", b"<html")) \
-                and att["ext"] not in ("html", "htm")
-            if f.status_code != 200 or login_page:
+            if f.status_code != 200 or is_login_page(f, att["ext"]):
                 logger.warning(f"Entry {entry_id}: could not fetch {att['filename']} (HTTP {f.status_code})")
                 result["error"] = f"could not fetch {att['filename']} (HTTP {f.status_code})"
                 continue

@@ -155,3 +155,40 @@ def test_a_file_already_in_the_kb_from_another_source_is_not_counted(tmp_path, m
     db = _DB(raws={"r-docdb": SimpleNamespace(source_id="mu2e-docdb", doc_id="1234-plan_xlsx")})
     res = _source(http).process_item(ITEM, tmp_path, db)
     assert res.get("skipped") and res["error"] is None and res["document_ids"] == []
+
+
+# What ECL sends without a valid session (checked 2026-11-30): a redirect to
+# /U/login, which the client follows to an HTTP 200 page with this form.
+LOGIN_URL = "https://dbweb1.fnal.gov:8443/ECL/mu2e/U/login?message=Login%20required&ret_url=/ECL/mu2e/E/file/1/a.html"
+LOGIN_PAGE = (b'<html><head><title> The Mu2e Electronic Logbook </title></head><body>'
+              b'<form name="loginform" action="https://dbweb1.fnal.gov:8443/ECL/mu2e/U/doLogin" method="POST">')
+
+
+def _resp(content, url="https://dbweb1.fnal.gov:8443/ECL/mu2e/E/file/1/a"):
+    return SimpleNamespace(status_code=200, content=content, url=url)
+
+
+@pytest.mark.parametrize("ext", ["html", "htm", "pdf", "xlsx"])
+def test_the_login_page_is_recognised_for_every_file_type(ext):
+    """Review of #34: HTML attachments skipped the check, so a login page was indexed as the file."""
+    assert ecl.is_login_page(_resp(LOGIN_PAGE, url=LOGIN_URL), ext)       # by where the redirect ended
+    assert ecl.is_login_page(_resp(LOGIN_PAGE), ext)                      # by the page itself
+
+
+def test_a_real_html_attachment_is_not_a_login_page():
+    assert not ecl.is_login_page(_resp(b"<!DOCTYPE html><html><body><h1>Shift summary</h1>"), "html")
+
+
+def test_a_non_html_file_served_as_html_is_not_the_file():
+    assert ecl.is_login_page(_resp(b"<!DOCTYPE html><html>something else"), "pdf")
+    assert not ecl.is_login_page(_resp(b"%PDF-1.7"), "pdf")
+
+
+def test_a_redirect_to_the_login_page_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(ecl, "add_document", lambda *a, **k: pytest.fail("must not import a login page"))
+    http = _HTTP({})
+    http.get = lambda url, params=None, timeout=None: (
+        SimpleNamespace(status_code=200, text=GET) if url.endswith("/E/xml_get")
+        else _resp(b"PK\x03\x04 looks like a file", url=LOGIN_URL))
+    res = _source(http).process_item(ITEM, tmp_path, _DB())
+    assert "could not fetch" in res["error"]
