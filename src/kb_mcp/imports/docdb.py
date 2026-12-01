@@ -51,6 +51,23 @@ def parse_docdb_datetime(value: Optional[str]) -> Optional[datetime]:
     return naive.replace(tzinfo=_DOCDB_TZ).astimezone(timezone.utc)
 
 
+def docdb_times(meta: Optional[Dict[str, Any]]) -> tuple:
+    """(creating_time, update_time) of a DocDB document, from its stored metadata.
+
+    The import keeps DocDB's "Document Created" and "Contents Revised" stamps
+    as text in the metadata (`created`, `revised_content`). This turns them
+    into the values of the Document columns, so that every path that creates
+    a Document from that metadata -- the import itself, and a later parse of
+    a file that was downloaded with --skip-parse -- stores the same dates.
+
+    Metadata of another source (no `docdb_id`) gives (None, None): its
+    `created` key, if it has one, is not in DocDB's format.
+    """
+    if not meta or meta.get("docdb_id") is None:
+        return None, None
+    return parse_docdb_datetime(meta.get("created")), parse_docdb_datetime(meta.get("revised_content"))
+
+
 def _latest_stored_revision(
     rows: List[Any],
     keys: tuple = ("revised_content", "created"),
@@ -581,8 +598,7 @@ class DocDBSource(Source):
         # than when we happened to ingest it. update_time tracks "Contents
         # Revised" only: "Metadata Revised" moves when someone retags a
         # topic or author, which does not change anything we parsed.
-        creating_time = parse_docdb_datetime(meta.get("created"))
-        update_time = parse_docdb_datetime(meta.get("revised_content"))
+        creating_time, update_time = docdb_times(kb_meta)
 
         # Second pass, now against DocDB's own content-revision stamp. The
         # listing date moves for metadata edits too — retagging a topic is
