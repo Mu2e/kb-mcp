@@ -15,7 +15,7 @@ locking itself).
 """
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy.orm import sessionmaker
@@ -49,8 +49,9 @@ def db(tmp_path, monkeypatch):
     database._SessionLocal = None
 
 
-def _raw(source_id="src", doc_id="doc-1", file_path=None, uri=None):
+def _raw(source_id="src", doc_id="doc-1", file_path=None, uri=None, meta=None):
     return RawDocument(
+        meta=meta,
         id=str(uuid.uuid4()),
         source_id=source_id,
         doc_id=doc_id,
@@ -250,3 +251,73 @@ class TestEmptyOnlyGuard:
 
         assert fake_ingest.calls == []
         assert result["skipped"] == 1
+
+
+_DOCDB_META = {"docdb_id": 5710, "created": "29 Jun 2015, 10:06", "revised_content": "25 Mar 2016, 07:36"}
+_CREATED = datetime(2015, 6, 29, 15, 6, tzinfo=timezone.utc)   # 10:06 CDT
+_REVISED = datetime(2016, 3, 25, 12, 36, tzinfo=timezone.utc)  # 07:36 CDT
+
+
+class TestSourceDatesFromMetadata:
+    """A file downloaded with --skip-parse has its DocDB dates only in the
+    metadata of the raw document; the later parse must store them on the
+    Document. (Found 2026-11-27: 31,843 of 33,062 DocDB text documents had
+    no creating_time, which makes a date filter useless.)"""
+
+    def test_first_parse_takes_dates_from_raw_metadata(self, db, tmp_path, fake_add_document, fake_ingest):
+        db.add(_raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META)))
+        db.commit()
+
+        tools.parse_all(source_id="src")
+
+        (call,) = fake_add_document.calls
+        assert call["creating_time"] == _CREATED
+        assert call["update_time"] == _REVISED
+
+    def test_full_pipeline_first_parse_takes_dates_from_raw_metadata(self, db, tmp_path, fake_add_document, fake_ingest):
+        # --full-pipeline parses through ingest() instead of add_document()
+        db.add(_raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META)))
+        db.commit()
+
+        tools.parse_all(source_id="src", full_pipeline=True)
+
+        assert fake_add_document.calls == []
+        (call,) = fake_ingest.calls
+        assert call["creating_time"] == _CREATED
+        assert call["update_time"] == _REVISED
+
+    def test_reparse_of_undated_document_takes_dates_from_raw_metadata(self, db, tmp_path, fake_add_document, fake_ingest):
+        raw = _raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META))
+        db.add(raw)
+        db.add(_doc(raw_document_id=raw.id))  # parsed earlier, without dates
+        db.commit()
+
+        tools.parse_all(source_id="src", force_reparse=True)
+
+        (call,) = fake_ingest.calls
+        assert call["creating_time"] == _CREATED
+        assert call["update_time"] == _REVISED
+
+    def test_reparse_keeps_dates_the_document_already_has(self, db, tmp_path, fake_add_document, fake_ingest):
+        kept = datetime(2020, 1, 2, 3, 4)
+        raw = _raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META))
+        db.add(raw)
+        db.add(_doc(raw_document_id=raw.id, creating_time=kept, update_time=kept))
+        db.commit()
+
+        tools.parse_all(source_id="src", force_reparse=True)
+
+        (call,) = fake_ingest.calls
+        assert call["creating_time"].replace(tzinfo=None) == kept
+        assert call["update_time"].replace(tzinfo=None) == kept
+
+    def test_metadata_of_another_source_gives_no_dates(self, db, tmp_path, fake_add_document, fake_ingest):
+        # no docdb_id: `created` here is some other system's field
+        db.add(_raw(file_path=_touch(tmp_path), meta={"created": "29 Jun 2015, 10:06"}))
+        db.commit()
+
+        tools.parse_all(source_id="src")
+
+        (call,) = fake_add_document.calls
+        assert call["creating_time"] is None
+        assert call["update_time"] is None

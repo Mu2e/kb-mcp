@@ -465,6 +465,7 @@ def parse_all(
     from sqlalchemy import and_
     from .db_models import RawDocument
     from .documents import add_document
+    from ..imports.docdb import docdb_times  # here, not at the top: imports -> kb -> imports
 
     from ..config import get_batch_config
 
@@ -629,6 +630,7 @@ def parse_all(
                     # aborted" errors. Rolling back to the savepoint instead
                     # keeps earlier documents in this batch intact and leaves
                     # the session usable for the rest of the loop.
+                    meta_created, meta_updated = docdb_times(raw_doc.meta)
                     savepoint = session.begin_nested()
                     try:
                         if existing is not None:
@@ -646,8 +648,10 @@ def parse_all(
                                 # including a freshly INSERTed row when identity
                                 # misses (e.g. a parser change), which patching
                                 # existing.id after the fact would miss entirely.
-                                creating_time=existing.creating_time,
-                                update_time=existing.update_time,
+                                # A document parsed before from a --skip-parse
+                                # download has none: take them from the metadata.
+                                creating_time=existing.creating_time or meta_created,
+                                update_time=existing.update_time or meta_updated,
                                 force_reparse=True,
                                 parser_name=parser_name,
                                 extract_images=extract_images,
@@ -677,6 +681,8 @@ def parse_all(
                                 doc_id=resolved_doc_id,
                                 uri=raw_doc.uri,
                                 meta=dict(raw_doc.meta or {}),
+                                creating_time=meta_created,
+                                update_time=meta_updated,
                                 parser_name=parser_name,
                                 extract_images=extract_images,
                                 describe_images=describe_images,
@@ -693,6 +699,11 @@ def parse_all(
                                 source_id=raw_doc.source_id,
                                 doc_id=resolved_doc_id,
                                 meta=raw_doc.meta,
+                                # The file was downloaded without parsing
+                                # (--skip-parse): the source's own dates are
+                                # only in the metadata, so read them from there.
+                                creating_time=meta_created,
+                                update_time=meta_updated,
                                 parser_name=parser_name,
                                 extract_images=extract_images,
                                 describe_images=describe_images,
