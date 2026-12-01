@@ -79,3 +79,24 @@ def test_a_failing_prewarm_is_reported_not_raised(capsys):
     tc._prewarm_vector_indexes(FakeEngine(conn), [T])
     out = capsys.readouterr().out
     assert "not prewarmed" in out and "pg_prewarm" in out
+
+
+def test_prewarm_runs_after_every_other_step(monkeypatch):
+    """--prewarm is the last step, after a rebuild that could evict the index again (review of #36)."""
+    from types import SimpleNamespace
+    order = []
+    monkeypatch.setattr(tc, "_db_maintain_steps", lambda args: order.append("steps"))
+    monkeypatch.setattr(tc, "_prewarm_vector_indexes", lambda engine, tables: order.append(("prewarm", tables)))
+
+    class Conn(FakeConn):
+        def execute(self, stmt, params=None):
+            return [("embeddings_a",), ("embeddings_b",)]
+
+    database = importlib.import_module("kb_mcp.kb.database")
+    monkeypatch.setattr(database, "get_engine", lambda: FakeEngine(Conn({})))
+    tc.cmd_db_maintain(SimpleNamespace(prewarm=True))
+    assert order == ["steps", ("prewarm", ["embeddings_a", "embeddings_b"])]
+
+    order.clear()
+    tc.cmd_db_maintain(SimpleNamespace(prewarm=False))
+    assert order == ["steps"]

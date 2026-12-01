@@ -1113,6 +1113,21 @@ def _prewarm_vector_indexes(engine, tables):
 
 
 def cmd_db_maintain(args):
+    """db-maintain's steps, then --prewarm last: after any rebuild that could evict the index again."""
+    _db_maintain_steps(args)
+    if getattr(args, "prewarm", False):
+        from ..database import get_engine
+        from sqlalchemy import text
+        engine = get_engine()
+        with engine.connect() as conn:
+            tables = [r[0] for r in conn.execute(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+                "AND tablename LIKE 'embeddings\\_%' ORDER BY 1"))]
+        print("Prewarming vector indexes...")
+        _prewarm_vector_indexes(engine, tables)
+
+
+def _db_maintain_steps(args):
     """Post-bulk-load Postgres bookkeeping: refresh planner statistics
     (ANALYZE), reclaim dead tuple space (VACUUM), and rebuild the pgvector
     IVFFlat indexes with a `lists` value sized to each table's current row
@@ -1245,9 +1260,6 @@ def cmd_db_maintain(args):
             for table in all_tables:
                 conn.execute(text(f'VACUUM "{table}"'))
         print("  done.")
-
-    if getattr(args, "prewarm", False):
-        _prewarm_vector_indexes(engine, [t for t, _dim in embedding_tables])
 
     if args.reindex_vectors:
         if not embedding_tables:

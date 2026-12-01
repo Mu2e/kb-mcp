@@ -159,3 +159,24 @@ def test_kb_search_other_errors_have_no_hint(monkeypatch):
     monkeypatch.setattr(search_pkg, "search_fulltext", broken)
     out = json.loads(mcp.kb_search(query="magnet", search_type="fulltext"))
     assert out == {"error": "database down"}
+
+
+@pytest.mark.parametrize("status,results,expected", [
+    ("ok", [1], None),
+    ("too_broad_estimate", [1], "too many chunks"),
+    ("too_broad_timeout", [], "too many chunks"),
+    ("error", [1], "failed"),
+])
+def test_kb_search_says_when_the_full_text_half_was_left_out(monkeypatch, status, results, expected):
+    """Results without the full-text half are labelled, empty or not (review of #36)."""
+    import json
+    kb = importlib.import_module("kb_mcp.kb")
+    mcp = importlib.import_module("kb_mcp.server.mcp")
+
+    monkeypatch.setattr(kb, "search", lambda **kw: {"results": results, "metadata": {"fulltext_status": status}})
+    monkeypatch.setattr(mcp, "_format_search_results", lambda rs: [{"text": "x"} for _ in rs])
+    out = json.loads(mcp.kb_search(query="magnet field map"))
+    if expected is None:
+        assert "note" not in out
+    else:
+        assert expected in out["note"]

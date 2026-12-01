@@ -249,15 +249,6 @@ def search_fulltext(
             **filter_params_dict,
         }
 
-        # Optional EXPLAIN ANALYZE
-        if explain_analyse:
-            explain_query = f"EXPLAIN (ANALYSE, BUFFERS) {fulltext_query}"
-            explain_results = session.execute(text(explain_query), query_params)
-            explain_output = [
-                str(row[0] if isinstance(row, tuple) else row) for row in explain_results
-            ]
-            logger.info("Full-text search query execution plan:\n" + "\n".join(explain_output))
-
         # Too broad to be worth ranking? See FulltextTooBroad. First the free
         # check, then a bound on the query itself. The savepoint keeps a
         # cancelled statement from aborting the caller's transaction, and
@@ -268,6 +259,17 @@ def search_fulltext(
             if estimate is not None and estimate > max_estimate:
                 raise FulltextTooBroad("estimate", f"about {estimate} chunks match, limit {max_estimate}")
         timeout_ms = int(search_config['fulltext_timeout_ms'])
+
+        # Optional EXPLAIN ANALYZE: after the breadth check, since it runs the
+        # whole ranking query (a broad one for tens of seconds).
+        if explain_analyse:
+            explain_query = f"EXPLAIN (ANALYSE, BUFFERS) {fulltext_query}"
+            explain_results = session.execute(text(explain_query), query_params)
+            explain_output = [
+                str(row[0] if isinstance(row, tuple) else row) for row in explain_results
+            ]
+            logger.info("Full-text search query execution plan:\n" + "\n".join(explain_output))
+
         try:
             with session.begin_nested():
                 if timeout_ms > 0:

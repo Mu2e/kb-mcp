@@ -510,8 +510,22 @@ def kb_search(
 
         results = response.get("results", [])
 
+        # A hybrid search whose full-text half was skipped or stopped (too
+        # broad) or failed returns its semantic half only; say so, so that an
+        # agent looking for an exact term knows the lexical match was not tried.
+        fulltext_status = (response.get("metadata") or {}).get("fulltext_status")
+        note = None
+        if fulltext_status and fulltext_status != "ok":
+            note = ("Semantic results only: the full-text (exact word) part of this search "
+                    + ("was left out because these words match too many chunks. For an exact term, "
+                       "search for a rarer word." if fulltext_status.startswith("too_broad")
+                       else "failed."))
+
         if not results:
-            return json.dumps({"message": "No results found", "results": []}, indent=2)
+            empty = {"message": "No results found", "results": []}
+            if note:
+                empty["note"] = note
+            return json.dumps(empty, indent=2)
 
         formatted_results = _format_search_results(results)
 
@@ -519,6 +533,8 @@ def kb_search(
             "count": len(formatted_results),
             "results": formatted_results,
         }
+        if note:
+            result_json["note"] = note
         if route_info:
             result_json["route"] = route_info
 
