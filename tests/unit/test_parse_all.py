@@ -274,6 +274,18 @@ class TestSourceDatesFromMetadata:
         assert call["creating_time"] == _CREATED
         assert call["update_time"] == _REVISED
 
+    def test_full_pipeline_first_parse_takes_dates_from_raw_metadata(self, db, tmp_path, fake_add_document, fake_ingest):
+        # --full-pipeline parses through ingest() instead of add_document()
+        db.add(_raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META)))
+        db.commit()
+
+        tools.parse_all(source_id="src", full_pipeline=True)
+
+        assert fake_add_document.calls == []
+        (call,) = fake_ingest.calls
+        assert call["creating_time"] == _CREATED
+        assert call["update_time"] == _REVISED
+
     def test_reparse_of_undated_document_takes_dates_from_raw_metadata(self, db, tmp_path, fake_add_document, fake_ingest):
         raw = _raw(file_path=_touch(tmp_path), meta=dict(_DOCDB_META))
         db.add(raw)

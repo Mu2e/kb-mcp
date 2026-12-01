@@ -681,6 +681,8 @@ def parse_all(
                                 doc_id=resolved_doc_id,
                                 uri=raw_doc.uri,
                                 meta=dict(raw_doc.meta or {}),
+                                creating_time=meta_created,
+                                update_time=meta_updated,
                                 parser_name=parser_name,
                                 extract_images=extract_images,
                                 describe_images=describe_images,
