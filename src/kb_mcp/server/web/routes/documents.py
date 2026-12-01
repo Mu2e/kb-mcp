@@ -1,5 +1,6 @@
 """Protected web interface for interactive MCP tool usage - document routes."""
 
+import re
 import json
 import logging
 import os
@@ -279,10 +280,17 @@ def find_cited_document(cited: str):
     parts as "no filter": an incomplete citation such as "/" or "mu2e-wiki/"
     returned every document, or every one of the source, and the link opened
     an unrelated one (review of #38).
+
+    Two spellings agents use are mapped first: Unicode dashes become "-"
+    (gpt-oss writes U+2011, so 963\u2011Magnetic_Design did not match
+    963-Magnetic_Design, 2026-12-01), and a bare DocDB number ("52276",
+    "DocDB 52276", "docdb-52276") falls back to that entry's text document
+    when no doc_id is literally the number (most carry a file suffix,
+    52276-FinalThesis_Claudia).
     """
     from ....kb import get
 
-    cited = (cited or "").strip()
+    cited = _DASHES.sub("-", (cited or "").replace("\u00a0", " ")).strip()
     if not cited:
         return None
 
@@ -297,7 +305,30 @@ def find_cited_document(cited: str):
         for doc in (found if isinstance(found, list) else [found] if found else []):
             if names(doc):
                 return doc
-    return None
+    number = _DOCDB_NUMBER.match(cited)
+    return _docdb_entry_document(number.group(1)) if number else None
+
+
+# Hyphen-like characters models write for "-": U+2010-2015, minus sign, small and full-width hyphen-minus.
+_DASHES = re.compile("[\u2010-\u2015\u2212\ufe63\uff0d]")
+# A DocDB entry by number: "52276", "DocDB 52276", "docdb-52276", "mu2e-docdb #52276", "DocDB:52276".
+_DOCDB_NUMBER = re.compile(r"^(?:(?:mu2e[-_ ]?)?docdb[-_ :#/]*)?#?(\d{1,6})$", re.IGNORECASE)
+
+
+def _docdb_entry_document(number: str):
+    """The text document of DocDB entry `number`, or None: the doc_id that is the number,
+    else the first by doc_id of those named "<number>-<file>"."""
+    from sqlalchemy import or_
+    from ....kb import get_db_session
+    from ....kb.db_models import Document
+
+    with get_db_session() as session:
+        doc = (session.query(Document.id, Document.source_id, Document.doc_id)
+               .filter(Document.source_id == "mu2e-docdb", Document.doc_type == "text",
+                       or_(Document.doc_id == number, Document.doc_id.like(f"{number}-%")))
+               .order_by((Document.doc_id != number), Document.doc_id)
+               .first())
+    return doc
 
 
 def setup_documents_routes(app, oauth_provider, session_manager: WebSessionManager, require_auth_html, require_auth_api):

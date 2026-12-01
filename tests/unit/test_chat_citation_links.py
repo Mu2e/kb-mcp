@@ -77,3 +77,30 @@ def test_an_incomplete_citation_does_not_open_an_unrelated_document(monkeypatch,
 def test_a_lookup_that_returns_another_document_is_not_taken(monkeypatch):
     monkeypatch.setattr(kb, "get", lambda *a, **kw: None if kw.get("doc_id") else SUBPAGE)
     assert find_cited_document("mu2e-wiki/Docker") is None
+
+
+# -- spellings agents use (2026-12-01) -------------------------------------------
+
+import kb_mcp.server.web.routes.documents as documents
+
+
+@pytest.mark.parametrize("dash", ["‐", "‑", "‒", "–", "—", "−", "－"])
+def test_a_unicode_dash_in_the_citation_still_finds_the_document(calls, dash):
+    """gpt-oss writes U+2011: 963‑Magnetic_Design did not match 963-Magnetic_Design."""
+    assert find_cited_document(f"mu2e{dash}wiki/Docker") is DOCKER
+
+
+@pytest.mark.parametrize("cited", ["52276", "DocDB 52276", "docdb-52276", "DocDB:52276", "mu2e-docdb #52276",
+                                   "DocDB 52276".replace(" ", " "), "DocDB‑52276"])
+def test_a_docdb_number_falls_back_to_that_entry(calls, monkeypatch, cited):
+    entry = SimpleNamespace(id="e", source_id="mu2e-docdb", doc_id="52276-FinalThesis_Claudia")
+    asked = []
+    monkeypatch.setattr(documents, "_docdb_entry_document", lambda n: (asked.append(n), entry)[1])
+    assert find_cited_document(cited) is entry
+    assert asked == ["52276"]
+
+
+@pytest.mark.parametrize("cited", ["Docker", "963-Magnetic_Design", "52276x", "run 52276", ""])
+def test_other_citations_do_not_take_the_number_fallback(calls, monkeypatch, cited):
+    monkeypatch.setattr(documents, "_docdb_entry_document", lambda n: pytest.fail(f"asked for {n}"))
+    find_cited_document(cited)
