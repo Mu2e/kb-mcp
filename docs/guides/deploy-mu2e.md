@@ -434,6 +434,21 @@ the last import.
   `kb embedding hnsw-index --drop hnsw`; to free the IVFFlat index once HNSW
   is verified, `kb embedding hnsw-index --drop ivfflat`.
 
+The job runs it with `--prewarm`: as its last step it loads the vector index
+searches use (the half-precision one when it is valid) back into the server's
+shared buffers with `pg_prewarm`. The import's writes push it out, and a search
+then reads it from disk: after a 700,000-row update (2026-11-27) plain DocDB
+searches took 40-240 s until the index was loaded again (~6 s after, the
+load itself ~4-7 s for 1.8 GB). Needs the `pg_prewarm` extension; without it
+the step says so and the job goes on.
+
+`deploy/mu2e.env` sets `SEARCH_VECTOR_INDEX=hnsw-half`. A search uses the
+half-precision index whenever it is valid, whatever this says; the setting
+decides which index `db-maintain` builds where one is missing. Once the
+release is deployed and searches are verified, free the full-precision index
+(3.1 GB) with `kb embedding hnsw-index --drop hnsw`, which refuses to drop a
+table's last valid vector index.
+
 So the first import after such an upgrade runs longer. To build them at a
 time you choose, run `kb tools db-maintain` by hand right after deploying.
 

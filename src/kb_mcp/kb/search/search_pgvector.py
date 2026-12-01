@@ -107,6 +107,27 @@ def _coarse_chunk_total(
         return None
 
 
+def _half_index_valid(session, table_name: str) -> bool:
+    """Whether the embedding table has a valid half-precision HNSW index.
+
+    Asked on every index-path search (one catalog lookup, well under a
+    millisecond) rather than remembered: the index is built and dropped
+    CONCURRENTLY while the server runs, and ordering by the half-precision
+    expression without it would compute every distance in the table.
+    """
+    from ..embedding.embedding import hnsw_index_name
+
+    name = hnsw_index_name(table_name, half=True)
+    try:
+        with session.begin_nested():  # a failed lookup must not abort the search's transaction
+            return bool(session.execute(
+                text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:n)"),
+                {"n": f'"{name}"'},
+            ).scalar())
+    except Exception:
+        return False
+
+
 def _search_pgvector(
     session,
     embedding_table,
@@ -214,6 +235,13 @@ def _search_pgvector(
     #    subset of that size costs a fraction of it, and it is exact.
     #  - more: the index path, where a filter most chunks pass lets the
     #    iterative scan stop early.
+    # The limit was 500,000 while the whole embedding table stayed in memory.
+    # It no longer does (1.63M vectors, 4.6 GB, 4 GB shared_buffers): measured
+    # 2026-11-25 on queries not seen before, doc_type=table (169,000 chunks)
+    # ranked exactly ran into the 30 s timeout six times out of six and
+    # doc_type=image (428,000) took 4.5-18 s, ~4 s even when repeated; through
+    # the index they took 4-9 s and 0.5-0.8 s, 0.1-0.6 s repeated. A source of
+    # a few thousand chunks (the wikis) stays exact: 0.3-1.3 s.
     vector_path = "index"
     filtered_chunks = None
     if where_clause_sql != "TRUE":
@@ -290,11 +318,22 @@ def _search_pgvector(
             LIMIT :initial_limit
         )"""
     else:
+        # The index only serves an ORDER BY on the expression it was built on.
+        # With a valid half-precision HNSW index (hnsw_index_name(half=True))
+        # that is `embedding::halfvec(dim) <=> halfvec`; the distances then
+        # come from the half-precision values too (they differ from the full
+        # ones in about the 4th digit), which keeps the index scan from
+        # reading the table's vectors. The exact path above stays full
+        # precision: it reads the table anyway.
+        distance_sql = "e.embedding <=> CAST(:query_embedding AS vector)"
+        if _half_index_valid(session, embedding_table.name):
+            dim = len(query_embedding)
+            distance_sql = f"e.embedding::halfvec({dim}) <=> CAST(:query_embedding AS halfvec({dim}))"
         knn_ctes = f"""
         knn AS MATERIALIZED (
             SELECT
                 e.chunk_id,
-                (e.embedding <=> CAST(:query_embedding AS vector)) AS distance
+                ({distance_sql}) AS distance
             FROM {embedding_table.name} e
             WHERE (
                 SELECT TRUE
@@ -303,7 +342,7 @@ def _search_pgvector(
                 WHERE c.id = e.chunk_id AND {where_clause_sql}{visibility_condition}
                 LIMIT 1
             )
-            ORDER BY e.embedding <=> CAST(:query_embedding AS vector)
+            ORDER BY {distance_sql}
             LIMIT :initial_limit
         )"""
     # Grouping the candidates by document needs only (chunk id, document id),
@@ -424,7 +463,33 @@ def _search_pgvector(
         logger.info("Query execution plan:\n" + "\n".join(explain_output))
         print("Query execution plan:\n" + "\n".join(explain_output))
 
-    results = session.execute(text(vector_query), query_params).all()
+    # Candidates in two steps on the index path. Every candidate is a row read
+    # from the embedding table (an HNSW scan cannot answer from the index
+    # alone) on top of the index pages walked to find it: measured 2026-11-25
+    # with the index in memory, 1,000 candidates for a query not seen before
+    # cost 3.2-3.6 s, ~600 table pages from disk. The documents returned are
+    # those of the nearest candidates, so a first step that already holds
+    # max_results documents gives the same documents as the full number --
+    # only fewer of their further chunks. The full number is read when the
+    # first step is short of documents (one long document can fill it); that
+    # second query walks pages the first one has just put in memory.
+    # "The same documents" holds for an exact search. HNSW is approximate and
+    # explores more of its graph when asked for more rows, so the smaller
+    # first step found fewer neighbours: source document in the top 10 for
+    # 78+50 of 181+137 eval questions, against 81+54 with 1,000 candidates at
+    # once (hnsw.ef_search = 200, 2026-11-25). Exploring as widely without
+    # reading more rows gives them back: ef_search = 1000 -> 82+54 (400 ->
+    # 82+51), which is why SEARCH_HNSW_EF_SEARCH defaults to 1000.
+    candidate_limits = [initial_limit]
+    start_limit = max_results * int(search_config['initial_limit_start_multiplier'])
+    if vector_path == "index" and 0 < start_limit < initial_limit:
+        candidate_limits = [start_limit, initial_limit]
+    for candidate_limit in candidate_limits:
+        query_params["initial_limit"] = candidate_limit
+        results = session.execute(text(vector_query), query_params).all()
+        # No rows at all: more candidates cannot find any either.
+        if not results or len({row.document_id for row in results}) >= max_results:
+            break
     # SET LOCAL outlives this query when the caller's savepoint is released:
     # the full-text half of a hybrid search runs in the same transaction.
     if timeout_ms > 0:
@@ -513,6 +578,7 @@ def _search_pgvector(
             "max_results": max_results,
             "vector_path": vector_path,
             "filtered_chunks": filtered_chunks,
+            "candidate_limit": candidate_limit,
         },
     }
 

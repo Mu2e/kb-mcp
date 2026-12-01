@@ -336,7 +336,8 @@ def cmd_embedding_hnsw_index(args):
         from ..embedding import hnsw_index
 
         print(hnsw_index(args.embedding_name, drop=args.drop, m=args.m, ef_construction=args.ef_construction,
-                         maintenance_work_mem=args.maintenance_work_mem, parallel_workers=args.parallel_workers))
+                         maintenance_work_mem=args.maintenance_work_mem, parallel_workers=args.parallel_workers,
+                         halfvec=args.halfvec))
     except Exception as e:
         print(f"Error: {e}")
         sys.exit(1)
@@ -522,8 +523,10 @@ def setup_commands(subparsers):
         help="Build an HNSW index next to the IVFFlat one (searches then use it), or drop one of the two",
     )
     embedding_hnsw_parser.add_argument("--embedding-name", help="Embedding config short name (default: the configured one)")
-    embedding_hnsw_parser.add_argument("--drop", choices=["hnsw", "ivfflat"],
-                                       help="Drop this index instead of building (ivfflat only while a valid HNSW index exists)")
+    embedding_hnsw_parser.add_argument("--halfvec", action="store_true",
+                                       help="Build the half-precision HNSW index (about 60%% of the size; searches use it once valid)")
+    embedding_hnsw_parser.add_argument("--drop", choices=["hnsw", "hnsw-half", "ivfflat"],
+                                       help="Drop this index instead of building (only while another valid vector index exists)")
     embedding_hnsw_parser.add_argument("--m", type=int, default=16, help="HNSW links per node (default: 16)")
     embedding_hnsw_parser.add_argument("--ef-construction", type=int, default=64,
                                        help="HNSW build candidate list size (default: 64)")

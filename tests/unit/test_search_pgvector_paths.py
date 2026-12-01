@@ -305,3 +305,113 @@ def test_the_exact_path_sets_no_index_settings():
     s = FakeSession(count=10)
     run(s, filter={"term": {"doc_type": "text"}})
     assert not [x for x in s.settings() if "hnsw" in x or "ivfflat" in x]
+
+
+# --- half-precision HNSW index ----------------------------------------------
+# An index serves only an ORDER BY on the expression it was built on, so the
+# index path must order by the half-precision cast exactly when that index is
+# valid; otherwise the planner computes every distance in the table.
+
+class HalfIndexSession(FakeSession):
+    """A database where embeddings_st_test_hnsw_half_idx exists and is valid."""
+
+    def execute(self, stmt, params=None):
+        if "indisvalid" in str(stmt):
+            self.sql.append(str(stmt))
+            self.params.append(params or {})
+            valid = (params or {}).get("n") == '"embeddings_st_test_hnsw_half_idx"'
+            return SimpleNamespace(scalar=lambda: valid)
+        return super().execute(stmt, params)
+
+
+def test_index_path_orders_by_the_half_precision_cast_when_that_index_is_valid():
+    s = HalfIndexSession(count=None)
+    run(s)
+    (query,) = s.vector_queries()
+    expr = "e.embedding::halfvec(3) <=> CAST(:query_embedding AS halfvec(3))"
+    assert f"({expr}) AS distance" in query and f"ORDER BY {expr}" in query
+    assert "AS vector" not in query
+
+
+def test_index_path_stays_full_precision_without_the_half_precision_index():
+    s = FakeSession(count=None)
+    run(s)
+    (query,) = s.vector_queries()
+    assert "ORDER BY e.embedding <=> CAST(:query_embedding AS vector)" in query
+    assert "halfvec" not in query
+
+
+def test_exact_path_stays_full_precision_even_with_the_half_precision_index():
+    s = HalfIndexSession(count=10)
+    run(s, filter={"term": {"source_id": "x"}})
+    (query,) = s.vector_queries()
+    assert "filtered AS MATERIALIZED" in query and "halfvec" not in query
+
+
+# --- candidates in two steps --------------------------------------------------
+# Each candidate costs a table row read, so the index path first asks for
+# max_results * SEARCH_INITIAL_LIMIT_START_MULTIPLIER candidates and reads the
+# full SEARCH_INITIAL_LIMIT_MULTIPLIER only when those hold too few documents.
+
+class RowsSession(FakeSession):
+    """The vector query returns one chunk for each of `docs_per_query[i]` documents on its i-th run."""
+
+    def __init__(self, docs_per_query, count=None):
+        super().__init__(count)
+        self.docs_per_query = list(docs_per_query)
+
+    def execute(self, stmt, params=None):
+        if "nearest AS" in str(stmt):
+            self.sql.append(str(stmt))
+            self.params.append(dict(params or {}))
+            n = self.docs_per_query[len(self.vector_queries()) - 1]
+            rows = [SimpleNamespace(document_id=f"d{i}", chunk_id=f"c{i}", chunk_index=0, chunk_strategy="tokens",
+                                    score=0.9, char_start_index=0, char_end_index=1, token_length=1,
+                                    section_path=None) for i in range(n)]
+            return SimpleNamespace(all=lambda: rows)
+        return super().execute(stmt, params)
+
+    def query(self, *a, **kw):  # the Document fetch after ranking
+        return SimpleNamespace(filter=lambda *a, **kw: SimpleNamespace(all=lambda: []))
+
+    def limits(self):
+        return [p["initial_limit"] for s, p in zip(self.sql, self.params) if "nearest AS" in s]
+
+
+@pytest.fixture
+def two_steps(monkeypatch):
+    monkeypatch.setenv("SEARCH_INITIAL_LIMIT_MULTIPLIER", "50")
+    monkeypatch.setenv("SEARCH_INITIAL_LIMIT_START_MULTIPLIER", "10")
+
+
+def test_enough_documents_in_the_first_candidates_means_one_small_query(two_steps):
+    s = RowsSession(docs_per_query=[5])
+    out = run(s)
+    assert s.limits() == [50]  # max_results 5 * 10
+    assert out["metadata"]["candidate_limit"] == 50
+
+
+def test_too_few_documents_reads_the_full_number_of_candidates(two_steps):
+    s = RowsSession(docs_per_query=[3, 5])
+    out = run(s)
+    assert s.limits() == [50, 250]
+    assert out["metadata"]["candidate_limit"] == 250
+
+
+def test_start_multiplier_zero_reads_the_full_number_at_once(two_steps, monkeypatch):
+    monkeypatch.setenv("SEARCH_INITIAL_LIMIT_START_MULTIPLIER", "0")
+    s = RowsSession(docs_per_query=[5])
+    run(s)
+    assert s.limits() == [250]
+
+
+def test_exact_path_is_not_split_into_steps(two_steps):
+    s = RowsSession(docs_per_query=[3], count=10)
+    run(s, filter={"term": {"source_id": "x"}})
+    assert s.limits() == [250]
+
+
+def test_no_candidates_at_all_is_not_asked_again(two_steps):
+    s = RowsSession(docs_per_query=[0])
+    run(s)
+    assert s.limits() == [50]

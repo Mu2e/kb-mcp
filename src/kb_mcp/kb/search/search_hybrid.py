@@ -106,7 +106,7 @@ def search_hybrid(
     """
     from ..database import get_db_session
     from .search import search_semantic
-    from .search_fulltext import search_fulltext
+    from .search_fulltext import FulltextTooBroad, search_fulltext
     from ..db_models import Document
 
     # Determine if we own the session
@@ -156,8 +156,10 @@ def search_hybrid(
             semantic_results.get("metadata", {}).get("embedding_name") or embedding_name
         )
 
-        # Run full-text search
+        # Run full-text search. fulltext_status: "ok", "too_broad_estimate" /
+        # "too_broad_timeout" (see FulltextTooBroad), or "error".
         fulltext_start = time.time()
+        fulltext_status = "ok"
         try:
             with session.begin_nested():
                 fulltext_results = search_fulltext(
@@ -174,9 +176,18 @@ def search_hybrid(
                     enforce_visibility=enforce_visibility,
                     **sub_kwargs
                 )
+        except FulltextTooBroad as e:
+            # Expected for ordinary vocabulary: the semantic half carries the
+            # search. Still counted in `errors`, so a search whose semantic
+            # half failed too raises instead of returning nothing.
+            logger.info(f"Full-text half left out: {e}")
+            errors.append(e)
+            fulltext_status = f"too_broad_{e.reason}"
+            fulltext_results = {"results": [], "metadata": {"total_results": 0}}
         except Exception as e:
             logger.error(f"Full-text search failed: {e}")
             errors.append(e)
+            fulltext_status = "error"
             fulltext_results = {"results": [], "metadata": {"total_results": 0}}
 
         # One half failing still gives results; both failing is an error, not
@@ -420,6 +431,7 @@ def search_hybrid(
                 "embedding_name": resolved_embedding_name,
                 "semantic_results": semantic_total_results,
                 "fulltext_results": fulltext_total_results,
+                "fulltext_status": fulltext_status,
                 "hybrid_results": len(final_results),
                 "rrf_k": rrf_k,
                 "reranked": reranker is not None,

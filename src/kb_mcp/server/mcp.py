@@ -510,8 +510,22 @@ def kb_search(
 
         results = response.get("results", [])
 
+        # A hybrid search whose full-text half was skipped or stopped (too
+        # broad) or failed returns its semantic half only; say so, so that an
+        # agent looking for an exact term knows the lexical match was not tried.
+        fulltext_status = (response.get("metadata") or {}).get("fulltext_status")
+        note = None
+        if fulltext_status and fulltext_status != "ok":
+            note = ("Semantic results only: the full-text (exact word) part of this search "
+                    + ("was left out because these words match too many chunks. For an exact term, "
+                       "search for a rarer word." if fulltext_status.startswith("too_broad")
+                       else "failed."))
+
         if not results:
-            return json.dumps({"message": "No results found", "results": []}, indent=2)
+            empty = {"message": "No results found", "results": []}
+            if note:
+                empty["note"] = note
+            return json.dumps(empty, indent=2)
 
         formatted_results = _format_search_results(results)
 
@@ -519,12 +533,27 @@ def kb_search(
             "count": len(formatted_results),
             "results": formatted_results,
         }
+        if note:
+            result_json["note"] = note
         if route_info:
             result_json["route"] = route_info
 
         return json.dumps(result_json, indent=2)
 
     except Exception as e:
+        from ..kb.search.search_fulltext import FulltextTooBroad
+        if isinstance(e, FulltextTooBroad):
+            # Only a full-text-only search gets here (hybrid search keeps its
+            # semantic half). The agent needs to know what to do next, not
+            # just that it failed: in the evals of 2026-11-25 agents that got
+            # the bare message retried the same broad words.
+            logger.info(f"kb_search: {e}")
+            return json.dumps({
+                "error": str(e),
+                "hint": "Full-text search is for rare exact terms (an error code, a part number, a "
+                        "name). These words match too many chunks to rank: search again with "
+                        "search_type 'hybrid' (the default), or use a rarer term.",
+            }, indent=2)
         logger.error(f"Error in kb_search: {e}", exc_info=True)
         return json.dumps({"error": str(e)}, indent=2)
 

@@ -1,5 +1,6 @@
 """Tools and utility commands (stats, logs, drop_table, chunk_and_embed_all, deduplicate)."""
 
+import time
 import json
 import sys
 
@@ -1070,7 +1071,63 @@ def cmd_db_kill_idle(args):
     print(f"Terminated {terminated} session(s).")
 
 
+def _prewarm_vector_indexes(engine, tables):
+    """Load the vector index each search walks into shared buffers (pg_prewarm).
+
+    A large write -- an import, a backfill, VACUUM -- pushes the index out of
+    the server's 4 GB of shared buffers, and every search then reads it back
+    from disk page by page: plain DocDB searches took 40-240 s and timed out
+    after a 700k-row backfill (2026-11-27), against ~6 s once the index was
+    loaded again (1.8 GB, 3.5-7 s with pg_prewarm). The index used is the
+    half-precision one when it is valid, as in search_pgvector, else the
+    full-precision one. Best-effort: a missing extension or index is reported,
+    never fatal.
+    """
+    from sqlalchemy import text
+    from ..embedding.embedding import hnsw_index_name
+
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level="AUTOCOMMIT")
+        for table in tables:
+            name = None
+            for half in (True, False):
+                candidate = hnsw_index_name(table, half=half)
+                valid = conn.execute(
+                    text("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(:n)"),
+                    {"n": f'"{candidate}"'},
+                ).scalar()
+                if valid:
+                    name = candidate
+                    break
+            if name is None:
+                print(f"  {table}: no valid HNSW index, nothing to prewarm")
+                continue
+            t0 = time.time()
+            try:
+                blocks = conn.execute(text("SELECT pg_prewarm(CAST(:n AS regclass), 'buffer')"),
+                                      {"n": f'"{name}"'}).scalar()
+            except Exception as e:  # noqa: BLE001 - extension missing, no privilege
+                print(f"  {name}: not prewarmed ({str(e).strip().splitlines()[0][:150]})")
+                continue
+            print(f"  {name}: {blocks:,} blocks loaded in {time.time() - t0:.1f}s")
+
+
 def cmd_db_maintain(args):
+    """db-maintain's steps, then --prewarm last: after any rebuild that could evict the index again."""
+    _db_maintain_steps(args)
+    if getattr(args, "prewarm", False):
+        from ..database import get_engine
+        from sqlalchemy import text
+        engine = get_engine()
+        with engine.connect() as conn:
+            tables = [r[0] for r in conn.execute(text(
+                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() "
+                "AND tablename LIKE 'embeddings\\_%' ORDER BY 1"))]
+        print("Prewarming vector indexes...")
+        _prewarm_vector_indexes(engine, tables)
+
+
+def _db_maintain_steps(args):
     """Post-bulk-load Postgres bookkeeping: refresh planner statistics
     (ANALYZE), reclaim dead tuple space (VACUUM), and rebuild the pgvector
     IVFFlat indexes with a `lists` value sized to each table's current row
@@ -1109,7 +1166,7 @@ def cmd_db_maintain(args):
     )
     from ..db_models import Base, ParserComparison, ParserCategories, LLMUsage, ImportRun  # noqa: F401
 
-    do_analyze = args.analyze or not (args.vacuum or args.reindex_vectors)
+    do_analyze = args.analyze or not (args.vacuum or args.reindex_vectors or getattr(args, "prewarm", False))
     engine = get_engine()
     inspector = sqlalchemy_inspect(engine)
     existing = set(inspector.get_table_names())
@@ -1157,14 +1214,19 @@ def cmd_db_maintain(args):
     # Once the HNSW index is valid the planner uses it. Roll back with
     # SEARCH_VECTOR_INDEX=ivfflat and `kb embedding hnsw-index --drop hnsw`.
     from ...config import get_search_config
-    if get_search_config()["vector_index"] == "hnsw":
+    # hnsw-half: the half-precision HNSW index (see hnsw_index_name); a
+    # full-precision one next to it is left alone, like the IVFFlat index.
+    vector_index = get_search_config()["vector_index"]
+    if vector_index in ("hnsw", "hnsw-half"):
         from ..embedding.embedding import _build_hnsw_index, hnsw_index_name
-        for table, _dim in embedding_tables:
+        half = vector_index == "hnsw-half"
+        for table, dim in embedding_tables:
             print(f"Checking HNSW index on {table}...")
-            if _build_hnsw_index(engine, table, hnsw_index_name(table),
+            if _build_hnsw_index(engine, table, hnsw_index_name(table, half=half),
                                  maintenance_work_mem=args.hnsw_maintenance_work_mem,
-                                 parallel_workers=args.parallel_workers):
-                print(f"  built {hnsw_index_name(table)}.")
+                                 parallel_workers=args.parallel_workers,
+                                 halfvec_dim=int(dim) if half else None):
+                print(f"  built {hnsw_index_name(table, half=half)}.")
             else:
                 print("  present.")
 
@@ -3169,6 +3231,11 @@ def setup_commands(subparsers):
     db_maintain_parser.add_argument(
         "--parallel-workers", type=int, default=None,
         help="Session max_parallel_maintenance_workers for index builds (default: the server's)",
+    )
+    db_maintain_parser.add_argument(
+        "--prewarm", action="store_true",
+        help="Last step: load the vector index searches use into shared buffers (pg_prewarm), "
+             "so the first searches after a large write do not read it from disk",
     )
     db_maintain_parser.set_defaults(func=cmd_db_maintain)
 

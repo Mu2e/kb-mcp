@@ -100,13 +100,17 @@ def _cases(corpus):
 # The kinds of filter that must never need a live count again: the
 # kb_chunk_counts view decides the path, so a missing view (run `kb tools
 # db-maintain`) fails here. The expected path follows the sizes in the
-# knowledge base against SEARCH_EXACT_MAX_CHUNKS (500000): text (1.0M on
-# 2026-11-21) is above it and takes the index; images (427k) and tables
-# (169k) are below it and are ranked exactly -- through the index every
-# image-filtered query timed out (2026-11-21).
+# knowledge base against SEARCH_EXACT_MAX_CHUNKS (20000): text (1.0M),
+# images (428k) and tables (169k) are all above it and take the index.
+# With the limit at 500000 images and tables were ranked exactly, because
+# through the index every image-filtered query timed out (2026-11-21: the
+# full-precision index, 1,000 candidates at once). With the half-precision
+# index and 200 candidates first, measured 2026-11-25 on queries not seen
+# before: images 0.5-0.8 s through the index against 4.5-18 s exact, tables
+# 4-9 s against a 30 s timeout six times out of six.
 COARSE = {
-    "source_id": "index", "doc_type=text": "index", "doc_type=image": "exact",
-    "source_id and doc_type": "index", "doc_type=table": "exact",
+    "source_id": "index", "doc_type=text": "index", "doc_type=image": "index",
+    "source_id and doc_type": "index", "doc_type=table": "index",
 }
 
 
